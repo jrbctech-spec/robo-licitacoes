@@ -105,9 +105,9 @@ def formatar_link_pncp(item: dict) -> str:
     
     if cnpj and ano and seq:
         try:
-            return f"https://pncp.gov.br/app/editais/{cnpj}/{ano}/{int(seq)}"
+            return f"https://www.pncp.gov.br/app/editais/{cnpj}/{ano}/{int(seq)}"
         except Exception:
-            return f"https://pncp.gov.br/app/editais/{cnpj}/{ano}/{seq}"
+            return f"https://www.pncp.gov.br/app/editais/{cnpj}/{ano}/{seq}"
 
     # 3. Fallback via regex no numeroControlePNCP (ex: 26063838000118-1-000129/2026)
     num_controle = item.get("numeroControlePNCP") or item.get("numero_controle_pncp") or ""
@@ -116,9 +116,9 @@ def formatar_link_pncp(item: dict) -> str:
         cnpj_extraido = m.group(1)
         seq_extraido = int(m.group(2))
         ano_extraido = m.group(3)
-        return f"https://pncp.gov.br/app/editais/{cnpj_extraido}/{ano_extraido}/{seq_extraido}"
+        return f"https://www.pncp.gov.br/app/editais/{cnpj_extraido}/{ano_extraido}/{seq_extraido}"
 
-    return "https://pncp.gov.br"
+    return "https://www.pncp.gov.br"
 
 from motor_assertivo import avaliar_certame
 from notificador_unificado import enviar_alerta_executivo
@@ -126,8 +126,10 @@ from coletor_nucleogov import varrer_municipios_nucleogov
 from siga_monitor import varrer_siga_to
 from radar_telegram import validar_edital_jrbc
 
+PNCP_CONSULTAS = {"ok": 0, "falhas": 0}
+
 def buscar_contratacoes_pncp(termo: str, modalidade: int = 8) -> list[dict]:
-    url = "https://pncp.gov.br/api/search/"
+    url = "https://www.pncp.gov.br/api/search/"
     params = {
         "q": termo,
         "tipos_documento": "edital",
@@ -143,6 +145,7 @@ def buscar_contratacoes_pncp(termo: str, modalidade: int = 8) -> list[dict]:
             res = requests.get(url, params=params, headers=HEADERS_PNCP, timeout=30)
             if res.status_code == 200:
                 dados = res.json()
+                PNCP_CONSULTAS["ok"] += 1
                 return dados.get("items", []) or dados.get("data", [])
             elif res.status_code == 429:
                 espera = 4 * (tentativa + 1)
@@ -155,6 +158,7 @@ def buscar_contratacoes_pncp(termo: str, modalidade: int = 8) -> list[dict]:
             espera = 3 * (tentativa + 1)
             logger.error(f"Falha de rede ao buscar '{termo}': {e}. Tentando novamente em {espera}s...")
             time.sleep(espera)
+    PNCP_CONSULTAS["falhas"] += 1
     return []
 
 def alerta_ja_enfileirado(licitacao_id):
@@ -389,6 +393,7 @@ def executar_varredura_tocantins():
 
 def executar_varredura_completa():
     logger.info("=== INICIANDO RADAR TRÍPLICE (JRBC TECH) ===")
+    PNCP_CONSULTAS.update(ok=0, falhas=0)
     notificados = carregar_historico_notificados()
     
     logger.info(">>> 1. Varrendo PNCP (Federal/Nacional)...")
@@ -433,6 +438,9 @@ def executar_varredura_completa():
     op_siga = varrer_siga_to()
     processar_outras_fontes(op_siga, notificados)
 
+    logger.info("Consultas PNCP concluídas: %d sucesso(s), %d falha(s)", PNCP_CONSULTAS["ok"], PNCP_CONSULTAS["falhas"])
+    if PNCP_CONSULTAS["falhas"]:
+        raise RuntimeError("Varredura PNCP incompleta: consulte as falhas registradas.")
     logger.info("=== RADAR TRÍPLICE FINALIZADO COM SUCESSO ===")
 
 if __name__ == "__main__":
