@@ -59,3 +59,6 @@ browser_profile/
 .venv/
 
 data/*.json
+
+# Perfis locais de navegadores
+chromium_profile/
