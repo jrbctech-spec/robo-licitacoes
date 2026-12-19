@@ -1,7 +1,7 @@
 """
 pncp_client.py – Cliente oficial para a API pública do Portal Nacional de Contratações Públicas (PNCP).
 
-Documentação OpenAPI: https://pncp.gov.br/api/consulta/swagger-ui/index.html
+Documentação OpenAPI: https://www.pncp.gov.br/api/consulta/swagger-ui/index.html
 
 Métodos principais:
   - buscar_compra(cnpj_orgao, ano, sequencial): Retorna metadados do certame, modalidade e modo de disputa.
@@ -108,8 +108,8 @@ def identificar_modalidade_pncp(dados_compra: dict[str, Any]) -> ModalidadePNCPE
 
 logger = logging.getLogger(__name__)
 
-BASE_URL_PNCP = "https://pncp.gov.br/api/consulta/v1"
-BASE_URL_PNCP_CORE = "https://pncp.gov.br/api/pncp/v1"
+BASE_URL_PNCP = "https://www.pncp.gov.br/api/consulta/v1"
+BASE_URL_PNCP_CORE = "https://www.pncp.gov.br/api/pncp/v1"
 HEADERS_HTTP = {
     "User-Agent": "JRBC-RoboLicitacoes/2.0 (suporte@jrbctech.com.br)",
     "Accept": "application/json",
@@ -150,7 +150,7 @@ def extrair_params_pncp(url_ou_texto: str) -> tuple[str, str, str]:
     Extrai (cnpj_orgao, ano, sequencial) de uma URL do PNCP ou string formatada.
 
     Exemplos:
-      - https://pncp.gov.br/app/editais/25053190000136/2026/000274
+      - https://www.pncp.gov.br/app/editais/25053190000136/2026/000274
       - 25053190000136/2026/000274
       - CNPJ: 25053190000136 Ano: 2026 Seq: 274
     """
@@ -280,7 +280,7 @@ def sincronizar_pncp_supabase(cnpj_orgao: str, ano: str, sequencial: str) -> tup
         "orgao": orgao_nome[:250],
         "objeto": objeto[:500],
         "modo_disputa": "aberto_fechado" if "fechado" in modo_disputa else "aberto",
-        "url_sala_disputa": f"https://pncp.gov.br/app/editais/{cnpj_orgao}/{ano}/{sequencial}",
+        "url_sala_disputa": f"https://www.pncp.gov.br/app/editais/{cnpj_orgao}/{ano}/{sequencial}",
         "status": "configurada",
     }
 
@@ -328,7 +328,7 @@ def buscar_licitacoes_propostas_pncp(
 ) -> dict[str, Any]:
     """
     Busca licitações com propostas abertas no PNCP por UF (Estado) e data limite.
-    Endpoint: GET https://pncp.gov.br/api/consulta/v1/contratacoes/proposta
+    Endpoint: GET https://www.pncp.gov.br/api/consulta/v1/contratacoes/proposta
     """
     url = f"{BASE_URL_PNCP}/contratacoes/proposta"
     params = {
@@ -353,10 +353,11 @@ def buscar_publicacoes_pncp(
     palavra_chave: Optional[str] = None,
     pagina: int = 1,
     tamanho_pagina: int = 20,
+    apenas_abertas: bool = False,
 ) -> dict[str, Any]:
     """
     Consulta o endpoint oficial da API do PNCP para publicações de licitação.
-    Endpoint: GET https://pncp.gov.br/api/consulta/v1/contratacoes/publicacao
+    Endpoint: GET https://www.pncp.gov.br/api/consulta/v1/contratacoes/publicacao
 
     Filtros suportados:
       - data_inicial: YYYYMMDD (padrão: 20 dias atrás)
@@ -366,6 +367,7 @@ def buscar_publicacoes_pncp(
       - uf: Sigla do estado (TO, SP, DF, etc.) ou None para todo o Brasil
       - palavra_chave: Filtro de texto no objeto/órgão
       - pagina, tamanho_pagina: Paginação
+      - apenas_abertas: Se True, filtra apenas oportunidades com prazo de proposta ABERTO
     """
     from datetime import datetime, timedelta
 
@@ -417,6 +419,11 @@ def buscar_publicacoes_pncp(
             if kw in (i.get("objetoCompra") or "").lower()
             or kw in (i.get("orgaoEntidade", {}).get("razaoSocial") or "").lower()
         ]
+
+    # Aplica filtro de prazo de proposta aberto se solicitado
+    if apenas_abertas:
+        from validador_prazos import proposta_esta_aberta
+        todos_itens = [i for i in todos_itens if proposta_esta_aberta(i)[0]]
 
     return {
         "data": todos_itens,
@@ -494,7 +501,7 @@ def minar_e_estruturar_certame(
         modalidade=modalidade,
         modo_disputa=compra.get("modoDisputaNome", "aberto"),
         data_hora_sessao=data_sessao,
-        url_certame=f"https://pncp.gov.br/app/editais/{cnpj_orgao}/{ano}/{sequencial}",
+        url_certame=f"https://www.pncp.gov.br/app/editais/{cnpj_orgao}/{ano}/{sequencial}",
         itens=itens_certame,
         arquivos_baixados=arquivos_baixados,
         pasta_certame=str(pasta_destino),
