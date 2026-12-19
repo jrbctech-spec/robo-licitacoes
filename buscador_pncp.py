@@ -191,8 +191,8 @@ def processar_e_salvar_edital(edital: dict, termo: str, modalidade_nome: str, no
     num_compra = edital.get("numeroCompra") or edital.get("numero")
     
     numero_controle = edital.get("numero_controle_pncp") or f"{cnpj}-{ano}-{seq}"
-    codigo_unidade = edital.get("unidadeOrgao", {}).get("codigoUnidade") or "S/ UASG"
-    numero_compra_fmt = f"{num_compra}/{ano}" if num_compra else "S/N"
+    codigo_unidade = (edital.get("unidadeOrgao") or {}).get("codigoUnidade") or edital.get("unidade_codigo") or None
+    numero_compra_fmt = f"{num_compra}/{ano}" if num_compra else numero_controle
     
     data_abertura = (
         edital.get("dataAberturaProposta")
@@ -290,8 +290,8 @@ def processar_outras_fontes(oportunidades, notificados):
         
         payload = {
             "numero_controle_pncp": id_unico,
-            "numero_uasg": "S/ UASG",
-            "numero_pregao": item.get("numero_processo"),
+            "numero_uasg": item.get("numero_uasg") or item.get("uasg") or item.get("unidade_codigo") or None,
+            "numero_pregao": item.get("numero_processo") or id_unico,
             "objeto": objeto,
             "orgao_nome": item.get("orgao_nome"),
             "uf": item.get("uf"),
