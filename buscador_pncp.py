@@ -157,6 +157,24 @@ def buscar_contratacoes_pncp(termo: str, modalidade: int = 8) -> list[dict]:
             time.sleep(espera)
     return []
 
+def alerta_ja_enfileirado(licitacao_id):
+    """A fila do n8n é a responsável pelo alerta quando recebeu o certame."""
+    if not supabase or not licitacao_id:
+        return False
+    try:
+        resultado = (
+            supabase.table("jrbc_alertas_licitacoes")
+            .select("id")
+            .eq("licitacao_id", licitacao_id)
+            .limit(1)
+            .execute()
+        )
+        return bool(resultado.data)
+    except Exception as exc:
+        logger.warning("Não foi possível consultar a fila de alertas (%s)", type(exc).__name__)
+        return False
+
+
 def processar_e_salvar_edital(edital: dict, termo: str, modalidade_nome: str, notificados: set):
     objeto = edital.get("objeto") or edital.get("description") or edital.get("objetoCompra") or ""
     if any(b in objeto.lower() for b in TERMOS_BLOQUEADOS) or not validar_edital_jrbc(objeto):
@@ -245,9 +263,13 @@ def processar_e_salvar_edital(edital: dict, termo: str, modalidade_nome: str, no
         except Exception as e:
             logger.warning(f"Aviso ao sincronizar itens do PNCP: {e}")
 
-    # 2. Envia para o Telegram (apenas inéditos)
+    # 2. A fila durável notifica certames novos; o envio direto cobre os demais.
     if numero_controle not in notificados:
-        if enviar_alerta_executivo(payload):
+        if alerta_ja_enfileirado(lic_id):
+            logger.info("Alerta encaminhado à fila n8n: %s", numero_controle)
+            notificados.add(numero_controle)
+            salvar_historico_notificados(notificados)
+        elif enviar_alerta_executivo(payload):
             logger.info(f"🔔 Alerta Telegram enviado: [{payload['uf']}] {numero_controle}")
             notificados.add(numero_controle)
             salvar_historico_notificados(notificados)
@@ -298,12 +320,15 @@ def processar_outras_fontes(oportunidades, notificados):
         # item["piso_seguro"] = payload["piso_seguro"]
         item["portal"] = "COMPRAS_GOV"
 
+        lic_id = None
         if supabase:
             try:
-                supabase.table("licitacoes").upsert(
+                resultado = supabase.table("licitacoes").upsert(
                     payload,
                     on_conflict="numero_controle_pncp"
                 ).execute()
+                if resultado.data:
+                    lic_id = resultado.data[0].get("id")
             except Exception as e:
                 erro_str = str(e)
                 if "PGRST204" in erro_str or "Could not find the" in erro_str:
@@ -311,10 +336,12 @@ def processar_outras_fontes(oportunidades, notificados):
                     payload.pop("prioridade", None)
                     payload.pop("portal", None)
                     try:
-                        supabase.table("licitacoes").upsert(
+                        resultado = supabase.table("licitacoes").upsert(
                             payload,
                             on_conflict="numero_controle_pncp"
                         ).execute()
+                        if resultado.data:
+                            lic_id = resultado.data[0].get("id")
                         logger.info("Salvo com sucesso em modo de compatibilidade.")
                     except Exception as fallback_e:
                         logger.error(f"Erro no fallback do Supabase: {fallback_e}")
@@ -322,8 +349,12 @@ def processar_outras_fontes(oportunidades, notificados):
                     logger.error(f"Erro ao salvar no Supabase (Fonte Externa): {e}")
 
         if id_unico not in notificados:
+            if alerta_ja_enfileirado(lic_id):
+                logger.info("Alerta encaminhado à fila n8n: %s", id_unico)
+                notificados.add(id_unico)
+                salvar_historico_notificados(notificados)
             # Passa o item original para ter 'esfera' e 'distancia_palmas'
-            if enviar_alerta_executivo(item):
+            elif enviar_alerta_executivo(item):
                 logger.info(f"🔔 Alerta Telegram enviado ({item.get('origem')}): {id_unico}")
                 notificados.add(id_unico)
                 salvar_historico_notificados(notificados)
