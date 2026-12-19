@@ -397,23 +397,34 @@ def executar_varredura_completa():
     notificados = carregar_historico_notificados()
     
     logger.info(">>> 1. Varrendo PNCP (Federal/Nacional)...")
-    for termo in TERMOS_CNAE:
-        editais = buscar_contratacoes_pncp(termo, modalidade=8)
+    falhas_pendentes = []
+
+    def buscar_e_processar(termo, modalidade, nome_modalidade):
+        falhas_antes = PNCP_CONSULTAS["falhas"]
+        editais = buscar_contratacoes_pncp(termo, modalidade=modalidade)
         for ed in editais:
             objeto = ed.get("objetoCompra") or ed.get("objeto") or ed.get("description") or ""
             if not validar_edital_jrbc(objeto):
                 continue
-            processar_e_salvar_edital(ed, termo, "Dispensa Eletrônica", notificados)
+            processar_e_salvar_edital(ed, termo, nome_modalidade, notificados)
         time.sleep(1.5)
+        return PNCP_CONSULTAS["falhas"] == falhas_antes
+
+    for termo in TERMOS_CNAE:
+        if not buscar_e_processar(termo, 8, "Dispensa Eletrônica"):
+            falhas_pendentes.append((termo, 8, "Dispensa Eletrônica"))
 
     for termo in TERMOS_CNAE[:5]:
-        editais = buscar_contratacoes_pncp(termo, modalidade=6)
-        for ed in editais:
-            objeto = ed.get("objetoCompra") or ed.get("objeto") or ed.get("description") or ""
-            if not validar_edital_jrbc(objeto):
-                continue
-            processar_e_salvar_edital(ed, termo, "Pregão Eletrônico", notificados)
-        time.sleep(1.5)
+        if not buscar_e_processar(termo, 6, "Pregão Eletrônico"):
+            falhas_pendentes.append((termo, 6, "Pregão Eletrônico"))
+
+    # Aguardar as outras consultas evita repetir imediatamente uma conexão instável.
+    if falhas_pendentes:
+        logger.warning("Repetindo %d consulta(s) PNCP após as demais pesquisas.", len(falhas_pendentes))
+        time.sleep(10)
+        for termo, modalidade, nome in falhas_pendentes:
+            PNCP_CONSULTAS["falhas"] -= 1
+            buscar_e_processar(termo, modalidade, nome)
 
     logger.info(">>> 1.5. Varrendo PNCP (Filtro Específico Tocantins - TO)...")
     try:

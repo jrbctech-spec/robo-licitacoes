@@ -41,6 +41,7 @@ jobs:
           python buscador_pncp.py
 
       - name: Persistir histórico de deduplicação no Git
+        if: ${{ always() }}
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
