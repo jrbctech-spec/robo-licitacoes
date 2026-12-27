@@ -14,6 +14,7 @@ import logging
 from datetime import datetime, timezone
 from pathlib import Path
 import requests
+from pncp_fila import ConsultaFalhou, retry_after_seconds, execute_round, save_atomic
 from dotenv import load_dotenv
 from supabase import create_client, Client
 from radar_telegram import validar_edital_jrbc, TERMOS_BLOQUEADOS
@@ -47,6 +48,7 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 CACHE_DIR = Path(__file__).resolve().parent / "data"
 CACHE_FILE = CACHE_DIR / "certames_notificados.json"
+FILA_FILE = CACHE_DIR / "pncp_consultas_pendentes.json"
 
 HEADERS_PNCP = {
     "User-Agent": "JRBC-Tech-Licitacoes/2.0 (suporte@jrbctech.com.br)",
@@ -84,11 +86,10 @@ def carregar_historico_notificados() -> set:
 def salvar_historico_notificados(notificados: set):
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     try:
-        with open(CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump({
-                "notificados": list(notificados),
-                "ultima_atualizacao": datetime.now().isoformat()
-            }, f, indent=2)
+        save_atomic(CACHE_FILE, {
+            "notificados": sorted(notificados),
+            "ultima_atualizacao": datetime.now().isoformat()
+        })
     except Exception as e:
         logger.error(f"Falha ao salvar cache de notificações: {e}")
 
@@ -140,26 +141,24 @@ def buscar_contratacoes_pncp(termo: str, modalidade: int = 8) -> list[dict]:
         "status": "aberto"
     }
 
-    for tentativa in range(5):
-        try:
-            res = requests.get(url, params=params, headers=HEADERS_PNCP, timeout=30)
-            if res.status_code == 200:
-                dados = res.json()
-                PNCP_CONSULTAS["ok"] += 1
-                return dados.get("items", []) or dados.get("data", [])
-            elif res.status_code == 429:
-                espera = 4 * (tentativa + 1)
-                logger.warning(f"Rate limit no PNCP. Aguardando {espera}s...")
-                time.sleep(espera)
-            else:
-                logger.warning(f"PNCP status {res.status_code} para '{termo}'.")
-                time.sleep(2 * (tentativa + 1))
-        except requests.RequestException as e:
-            espera = 3 * (tentativa + 1)
-            logger.error(f"Falha de rede ao buscar '{termo}': {e}. Tentando novamente em {espera}s...")
-            time.sleep(espera)
-    PNCP_CONSULTAS["falhas"] += 1
-    return []
+    try:
+        res = requests.get(url, params=params, headers=HEADERS_PNCP, timeout=30)
+    except requests.RequestException as exc:
+        raise ConsultaFalhou(type(exc).__name__) from exc
+    if res.status_code != 200:
+        raise ConsultaFalhou(
+            f"HTTP {res.status_code}",
+            rate_limit=res.status_code == 429,
+            retry_after=retry_after_seconds(res.headers.get("Retry-After")),
+        )
+    try:
+        dados = res.json()
+        items = dados.get("items", dados.get("data"))
+        if not isinstance(items, list) or any(not isinstance(i, dict) for i in items):
+            raise ValueError("Lista de editais ausente ou irregular")
+        return items
+    except (ValueError, AttributeError) as exc:
+        raise ConsultaFalhou("Resposta PNCP inválida") from exc
 
 def alerta_ja_enfileirado(licitacao_id):
     """A fila do n8n é a responsável pelo alerta quando recebeu o certame."""
@@ -257,7 +256,8 @@ def processar_e_salvar_edital(edital: dict, termo: str, modalidade_nome: str, no
                     lic_id = primeiro.get("id")
             logger.info(f"[{payload['uf']}] {modalidade_nome} salva: {payload['orgao_nome'][:30]}")
         except Exception as e:
-            logger.error(f"Erro ao salvar no Supabase: {e}")
+            logger.error("Erro ao salvar no Supabase: %s", type(e).__name__)
+            raise RuntimeError("Gravação do edital PNCP falhou") from e
 
     # Sincroniza itens essenciais se tivermos o ID
     if lic_id and cnpj and ano and seq:
@@ -397,49 +397,36 @@ def executar_varredura_completa():
     notificados = carregar_historico_notificados()
     
     logger.info(">>> 1. Varrendo PNCP (Federal/Nacional)...")
-    falhas_pendentes = []
+    consultas = [(t, 8, "Dispensa Eletrônica") for t in TERMOS_CNAE]
+    consultas += [(t, 6, "Pregão Eletrônico") for t in TERMOS_CNAE[:5]]
 
-    def buscar_e_processar(termo, modalidade, nome_modalidade):
-        falhas_antes = PNCP_CONSULTAS["falhas"]
-        editais = buscar_contratacoes_pncp(termo, modalidade=modalidade)
-        for ed in editais:
-            objeto = ed.get("objetoCompra") or ed.get("objeto") or ed.get("description") or ""
-            if not validar_edital_jrbc(objeto):
-                continue
-            processar_e_salvar_edital(ed, termo, nome_modalidade, notificados)
-        time.sleep(1.5)
-        return PNCP_CONSULTAS["falhas"] == falhas_antes
+    def processar(ed, termo, modalidade_nome):
+        objeto = ed.get("objetoCompra") or ed.get("objeto") or ed.get("description") or ""
+        if validar_edital_jrbc(objeto):
+            processar_e_salvar_edital(ed, termo, modalidade_nome, notificados)
 
-    for termo in TERMOS_CNAE:
-        if not buscar_e_processar(termo, 8, "Dispensa Eletrônica"):
-            falhas_pendentes.append((termo, 8, "Dispensa Eletrônica"))
-
-    for termo in TERMOS_CNAE[:5]:
-        if not buscar_e_processar(termo, 6, "Pregão Eletrônico"):
-            falhas_pendentes.append((termo, 6, "Pregão Eletrônico"))
-
-    # Aguardar as outras consultas evita repetir imediatamente uma conexão instável.
-    if falhas_pendentes:
-        logger.warning("Repetindo %d consulta(s) PNCP após as demais pesquisas.", len(falhas_pendentes))
-        time.sleep(10)
-        for termo, modalidade, nome in falhas_pendentes:
-            PNCP_CONSULTAS["falhas"] -= 1
-            buscar_e_processar(termo, modalidade, nome)
+    cobertura = execute_round(FILA_FILE, consultas, buscar_contratacoes_pncp, processar)
+    PNCP_CONSULTAS.update(ok=cobertura["ok"], falhas=cobertura["pendentes"])
+    logger.info("Cobertura PNCP por última consulta válida (janela 3h): %d/%d; %d pendente(s); %d tentada(s) nesta execução",
+                cobertura["ok"], cobertura["total"], cobertura["pendentes"], cobertura["tentadas_agora"])
 
     logger.info(">>> 1.5. Varrendo PNCP (Filtro Específico Tocantins - TO)...")
-    try:
-        from pncp_client import buscar_publicacoes_pncp
-        for mod in [6, 8]:
-            res_to = buscar_publicacoes_pncp(uf="TO", codigo_modalidade=mod, tamanho_pagina=50)
-            itens_to = res_to.get("data", [])
-            for item in itens_to:
-                objeto = item.get("objetoCompra") or item.get("objeto") or ""
-                if not validar_edital_jrbc(objeto):
-                    continue
-                processar_e_salvar_edital(item, "TI-TO", "Pregão Eletrônico" if mod == 6 else "Dispensa Eletrônica", notificados)
-            time.sleep(1.5)
-    except Exception as e:
-        logger.error(f"Erro ao varrer PNCP TO: {e}")
+    if cobertura["rate_limited"]:
+        logger.warning("Filtro PNCP TO adiado devido a Retry-After; NúcleoGov e SIGA preservados.")
+    else:
+        try:
+            from pncp_client import buscar_publicacoes_pncp
+            for mod in [6, 8]:
+                res_to = buscar_publicacoes_pncp(uf="TO", codigo_modalidade=mod, tamanho_pagina=50)
+                itens_to = res_to.get("data", [])
+                for item in itens_to:
+                    objeto = item.get("objetoCompra") or item.get("objeto") or ""
+                    if not validar_edital_jrbc(objeto):
+                        continue
+                    processar_e_salvar_edital(item, "TI-TO", "Pregão Eletrônico" if mod == 6 else "Dispensa Eletrônica", notificados)
+                time.sleep(1.5)
+        except Exception as e:
+            logger.error(f"Erro ao varrer PNCP TO: {e}")
 
     logger.info(">>> 2. Varrendo NúcleoGov (Municípios do TO)...")
     op_nucleo = varrer_municipios_nucleogov()

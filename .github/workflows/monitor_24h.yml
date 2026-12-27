@@ -17,10 +17,10 @@ jobs:
 
     steps:
       - name: Baixar código do repositório
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Configurar ambiente Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: 'pip'
@@ -31,6 +31,9 @@ jobs:
           if [ -f requirements.txt ]; then pip install -r requirements.txt; else pip install requests pydantic python-dotenv; fi
           python -m playwright install --with-deps chromium
 
+      - name: Testar fila PNCP sem chamadas externas
+        run: python -B -m unittest discover -s tests -p test_pncp_fila.py -v
+
       - name: Executar varredura do PNCP e envio de alertas
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -40,11 +43,17 @@ jobs:
         run: |
           python buscador_pncp.py
 
-      - name: Persistir histórico de deduplicação no Git
+      - name: Persistir histórico e fila PNCP no Git
         if: ${{ always() }}
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/certames_notificados.json || true
-          git commit -m "chore(cache): atualiza certames notificados [skip ci]" || echo "Nenhuma alteração no cache."
-          git push || echo "Sem mudanças para enviar."
+          for f in data/certames_notificados.json data/pncp_consultas_pendentes.json; do
+            if [ -f "$f" ]; then git add -- "$f"; fi
+          done
+          if git diff --cached --quiet; then
+            echo "Nenhuma alteração no cache."
+          else
+            git commit -m "chore(cache): atualiza fila PNCP e notificados [skip ci]"
+            git push
+          fi
