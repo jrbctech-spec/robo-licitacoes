@@ -2,41 +2,67 @@ name: Varredura Diaria de Licitacoes PNCP
 
 on:
   schedule:
-    # O GitHub usa o fuso UTC (Horário de Brasília/Palmas é UTC-3):
-    # 12:00 UTC = 09:00 da manhã
-    # 18:00 UTC = 15:00 da tarde
-    - cron: '0 12,18 * * *'
-  workflow_dispatch: # Permite disparar manualmente pelo site do GitHub se quiser testar
+    # Redundância diária: se horário já executou, cursor impede repetição.
+    - cron: '20 12,18 * * *'
+  workflow_dispatch:
+    inputs:
+      test_only:
+        description: Somente testes sem rede ou banco
+        type: boolean
+        default: true
 
 concurrency:
   group: jrbc-pncp-monitor
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   executar-busca:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 15
     steps:
       - name: Baixar código do repositório
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
-      - name: Configurar Python
-        uses: actions/setup-python@v5
+      - name: Configurar Python 3.11
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
-      - name: Instalar dependências
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          python -m playwright install --with-deps chromium
+      - name: Testes de regressão sem rede
+        run: python -B -m unittest discover -s tests -p 'test_radar_pncp_cloud.py' -v
 
-      - name: Executar Varredura PNCP e Salvar no Supabase
+      - name: Recuperar cursor e cooldown da nuvem
+        if: github.event_name == 'schedule' || (github.ref_name == 'main' && inputs.test_only == false)
+        uses: actions/cache/restore@v5
+        with:
+          path: data/pncp_cloud_state.json
+          key: pncp-cloud-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: pncp-cloud-v1-
+
+      - name: Coletar PNCP regional incremental e enfileirar certames novos
+        if: github.event_name == 'schedule' || (github.ref_name == 'main' && inputs.test_only == false)
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: |
-          python buscador_pncp.py
+        run: python -B scripts/radar_pncp_cloud.py
+
+      - name: Persistir cursor e cooldown mesmo se coleta parcial
+        if: always() && (github.event_name == 'schedule' || (github.ref_name == 'main' && inputs.test_only == false)) && hashFiles('data/pncp_cloud_state.json') != ''
+        uses: actions/cache/save@v5
+        with:
+          path: data/pncp_cloud_state.json
+          key: pncp-cloud-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Publicar relatório de cobertura e falhas
+        if: always() && (github.event_name == 'schedule' || (github.ref_name == 'main' && inputs.test_only == false))
+        uses: actions/upload-artifact@v6
+        with:
+          name: pncp-cloud-report
+          path: data/pncp_cloud_report.json
+          if-no-files-found: warn
+          retention-days: 14
